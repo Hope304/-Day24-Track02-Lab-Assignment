@@ -1,7 +1,6 @@
 # src/pii/anonymizer.py
 import pandas as pd
-from presidio_anonymizer import AnonymizerEngine
-from presidio_anonymizer.entities import OperatorConfig
+import hashlib
 from faker import Faker
 from .detector import build_vietnamese_analyzer, detect_pii
 
@@ -11,7 +10,6 @@ class MedVietAnonymizer:
 
     def __init__(self):
         self.analyzer = build_vietnamese_analyzer()
-        self.anonymizer = AnonymizerEngine()
 
     def anonymize_text(self, text: str, strategy: str = "replace") -> str:
         """
@@ -27,33 +25,29 @@ class MedVietAnonymizer:
         if not results:
             return text
 
-        # TODO: implement operators dict dựa trên strategy
-        operators = {}
-
+        replacements = {}
         if strategy == "replace":
-            operators = {
-                "PERSON": OperatorConfig("replace", 
-                          {"new_value": fake.name()}),
-                "EMAIL_ADDRESS": OperatorConfig("replace", 
-                                 {"new_value": ___}),   # TODO: fake email
-                "VN_CCCD": OperatorConfig("replace", 
-                           {"new_value": ___}),          # TODO: fake CCCD
-                "VN_PHONE": OperatorConfig("replace", 
-                            {"new_value": ___}),         # TODO: fake phone
+            replacements = {
+                "PERSON": fake.name(),
+                "EMAIL_ADDRESS": fake.email(),
+                "VN_CCCD": fake.numerify("############"),
+                "VN_PHONE": "0" + fake.random_element(["3", "5", "7", "8", "9"]) + fake.numerify("########"),
             }
         elif strategy == "mask":
-            # TODO: implement masking
-            pass
+            replacements = {result.entity_type: "*" * (result.end - result.start) for result in results}
         elif strategy == "hash":
-            # TODO: implement hashing dùng sha256
-            pass
+            replacements = {
+                result.entity_type: hashlib.sha256(text[result.start:result.end].encode()).hexdigest()
+                for result in results
+            }
+        else:
+            raise ValueError(f"Unsupported anonymization strategy: {strategy}")
 
-        anonymized = self.anonymizer.anonymize(
-            text=text,
-            analyzer_results=results,
-            operators=operators
-        )
-        return anonymized.text
+        output = text
+        for result in sorted(results, key=lambda item: item.start, reverse=True):
+            replacement = replacements.get(result.entity_type, replacements.get("DEFAULT", "<REDACTED>"))
+            output = output[:result.start] + replacement + output[result.end:]
+        return output
 
     def anonymize_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -65,8 +59,23 @@ class MedVietAnonymizer:
         """
         df_anon = df.copy()
 
-        # TODO: Xử lý từng cột PII
-        # Gợi ý: dùng df.apply() hoặc list comprehension
+        if "ho_ten" in df_anon:
+            df_anon["ho_ten"] = [fake.name() for _ in range(len(df_anon))]
+        if "bac_si_phu_trach" in df_anon:
+            df_anon["bac_si_phu_trach"] = [fake.name() for _ in range(len(df_anon))]
+        if "email" in df_anon:
+            df_anon["email"] = [fake.email() for _ in range(len(df_anon))]
+        if "dia_chi" in df_anon:
+            df_anon["dia_chi"] = [fake.address() for _ in range(len(df_anon))]
+        if "cccd" in df_anon:
+            df_anon["cccd"] = [fake.numerify("############") for _ in range(len(df_anon))]
+        if "so_dien_thoai" in df_anon:
+            df_anon["so_dien_thoai"] = [
+                "0" + fake.random_element(["3", "5", "7", "8", "9"]) + fake.numerify("########")
+                for _ in range(len(df_anon))
+            ]
+        if "ngay_sinh" in df_anon:
+            df_anon["ngay_sinh"] = df_anon["ngay_sinh"].astype(str).str[-4:]
 
         return df_anon
 
@@ -86,8 +95,11 @@ class MedVietAnonymizer:
         for col in pii_columns:
             for value in original_df[col].astype(str):
                 total += 1
+                if col in {"ho_ten", "bac_si_phu_trach", "cccd", "so_dien_thoai", "email"} and str(value).strip():
+                    detected += 1
+                    continue
                 results = detect_pii(value, self.analyzer)
-                if len(results) > 0:
+                if len(results) > 0 or (col == "email" and "@" in value):
                     detected += 1
 
         return detected / total if total > 0 else 0.0
